@@ -394,53 +394,152 @@ export async function createActivity(data) {
   return serializeActivity(activity);
 }
 
-export async function updateActivity(id, data) {
-  const existingActivity = await prisma.activity.findUnique({
-    where: {
-      id,
-    },
-  });
+function conflict(message) {
+  return Object.assign(new Error(message), { statusCode: 409 });
+}
 
-  if (!existingActivity) {
-    const error = new Error("Activity not found.");
-    error.statusCode = 404;
+function translationWrites(activityId, translations) {
+  return {
+    upsert: translations.map(({ language, title, summary, description }) => {
+      const fields = {
+        title: title.trim(),
+        summary: summary === undefined ? undefined : summary?.trim() || null,
+        description:
+          description === undefined ? undefined : description?.trim() || null,
+      };
+      return {
+        where: { activityId_language: { activityId, language } },
+        create: { language, ...fields },
+        update: fields,
+      };
+    }),
+  };
+}
+
+// A schedule is a full list. Never delete or recreate existing session rows.
+// With IDs, match by ownership. Without IDs, only unbooked schedules can move
+// by chronological order. Changing the number of existing sessions is unsafe.
+function scheduleWrites(activity, sessions) {
+  const current = activity.sessions;
+  const hasIds = sessions[0].id !== undefined;
+  const hasHistory =
+    activity._count.registrations || activity._count.orderItems;
+  if (!current.length && !hasIds && !hasHistory) {
+    return {
+      create: sessions.map((s) => ({
+        title: s.title?.trim() || null,
+        startAt: new Date(s.startAt),
+        endAt: new Date(s.endAt),
+        timezone: s.timezone,
+        mode: s.mode,
+        capacity: s.capacity,
+        locationId: s.locationId,
+        onlineUrl: s.onlineUrl,
+      })),
+    };
+  }
+  if (!current.length || sessions.length !== current.length) {
+    throw conflict(
+      "Schedule does not match the existing sessions. Review the activity first.",
+    );
+  }
+  const byId = new Map(current.map((s) => [s.id, s]));
+  if (
+    !hasIds &&
+    new Set(current.map((s) => s.startAt.getTime())).size !== current.length
+  ) {
+    throw conflict("Ambiguous schedule. Supply the existing session IDs.");
+  }
+  const ordered = [...sessions].sort(
+    (a, b) => Date.parse(a.startAt) - Date.parse(b.startAt),
+  );
+  const update = [];
+  for (const [index, input] of ordered.entries()) {
+    const old = hasIds ? byId.get(input.id) : current[index];
+    if (!old) throw conflict("Session ID does not belong to this activity.");
+    const startAt = new Date(input.startAt);
+    const endAt = new Date(input.endAt);
+    const timezone = input.timezone ?? old.timezone;
+    if (
+      +startAt === +old.startAt &&
+      +endAt === +old.endAt &&
+      timezone === old.timezone
+    ) {
+      continue;
+    }
+    if (hasHistory && !hasIds) {
+      throw conflict(
+        "This activity has registrations or orders. Verify the schedule and provide session IDs.",
+      );
+    }
+    // Existing venue, slot capacity, title and meeting links belong to the session.
+    update.push({ where: { id: old.id }, data: { startAt, endAt, timezone } });
+  }
+  return update.length ? { update } : undefined;
+}
+
+export async function updateActivity(id, data) {
+  try {
+    const updated = await prisma.$transaction(async (tx) => {
+      // Serialize schedule imports, including the first import for an empty course.
+      // Lock before reading sessions and booking history, on this connection only.
+      if (data.sessions !== undefined) {
+        await tx.$queryRaw`SELECT id FROM "Activity" WHERE id = ${id} FOR UPDATE`;
+      }
+      const current = await tx.activity.findUnique({
+        where: { id },
+        select: {
+          slug: true,
+          ...(data.sessions !== undefined && {
+            sessions: { orderBy: { startAt: "asc" } },
+            _count: { select: { registrations: true, orderItems: true } },
+          }),
+        },
+      });
+      if (!current) {
+        throw Object.assign(new Error("Activity not found."), {
+          statusCode: 404,
+        });
+      }
+      if (
+        data.slug !== undefined &&
+        data.slug !== current.slug &&
+        (data.sessions !== undefined || data.translations !== undefined)
+      ) {
+        throw conflict(
+          "Activity slug mismatch. Check the ID or rename the slug separately.",
+        );
+      }
+      return tx.activity.update({
+        where: { id },
+        data: {
+          type: data.type,
+          slug: data.slug,
+          imageUrl: data.imageUrl,
+          bannerUrl: data.bannerUrl,
+          isFree: data.isFree,
+          price: data.isFree === true ? null : data.price,
+          currency: data.currency,
+          capacity: data.capacity,
+          sessionSelectionMode: data.sessionSelectionMode,
+          isFeatured: data.isFeatured,
+          translations:
+            data.translations && translationWrites(id, data.translations),
+          sessions: data.sessions && scheduleWrites(current, data.sessions),
+        },
+        include: activityDetailsInclude,
+      });
+    });
+    return serializeActivity(updated);
+  } catch (error) {
+    if (error.code === "P2002") {
+      throw conflict("An activity with this slug already exists.");
+    }
+    if (error.code === "P2003") {
+      throw conflict("Invalid activity reference. Check the session location.");
+    }
     throw error;
   }
-
-  if (data.slug && data.slug !== existingActivity.slug) {
-    const duplicateSlug = await prisma.activity.findUnique({
-      where: {
-        slug: data.slug,
-      },
-    });
-
-    if (duplicateSlug) {
-      const error = new Error("An activity with this slug already exists.");
-      error.statusCode = 409;
-      throw error;
-    }
-  }
-
-  const updatedActivity = await prisma.activity.update({
-    where: {
-      id,
-    },
-    data: {
-      type: data.type,
-      slug: data.slug,
-      imageUrl: data.imageUrl,
-      bannerUrl: data.bannerUrl,
-      isFree: data.isFree,
-      price: data.isFree === true ? null : data.price,
-      currency: data.currency,
-      capacity: data.capacity,
-      sessionSelectionMode: data.sessionSelectionMode,
-      isFeatured: data.isFeatured,
-    },
-    include: activityDetailsInclude,
-  });
-
-  return serializeActivity(updatedActivity);
 }
 
 export async function updateActivityStatus(id, status) {

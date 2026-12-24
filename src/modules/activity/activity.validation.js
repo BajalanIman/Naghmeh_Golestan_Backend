@@ -288,7 +288,117 @@ export function validateCreateActivity(req, res, next) {
   next();
 }
 
+function validInstant(value) {
+  // Reject local times without an offset and impossible dates (e.g. Feb 30).
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/.test(
+      value,
+    ) ||
+    !Number.isFinite(Date.parse(value))
+  )
+    return false;
+
+  const day = value.slice(0, 10);
+  return new Date(day).toISOString().slice(0, 10) === day;
+}
+
+function checkActivityContent({ translations, sessions }) {
+  if (translations !== undefined) {
+    if (!Array.isArray(translations) || !translations.length) {
+      return "Provide a non-empty translations array or omit it.";
+    }
+    const seen = new Set();
+    for (const t of translations) {
+      if (!allowedLanguages.includes(t?.language) || seen.has(t.language)) {
+        return "Each translation must have a unique EN, DE or FA language.";
+      }
+      seen.add(t.language);
+      if (typeof t.title !== "string" || t.title.trim().length < 2) {
+        return "Each translation needs a valid title.";
+      }
+      if (
+        [t.summary, t.description].some(
+          (v) => v != null && typeof v !== "string",
+        )
+      ) {
+        return "Summary and description must be strings or null.";
+      }
+    }
+  }
+
+  if (sessions === undefined) return;
+  if (!Array.isArray(sessions) || !sessions.length) {
+    return "Provide a non-empty sessions array or omit it.";
+  }
+  const ids = new Set();
+  const starts = new Set();
+  for (const s of sessions) {
+    if (
+      !validInstant(s?.startAt) ||
+      !validInstant(s.endAt) ||
+      Date.parse(s.endAt) <= Date.parse(s.startAt)
+    ) {
+      return "Use valid ISO dates with offsets. endAt must be after startAt.";
+    }
+    if (starts.has(Date.parse(s.startAt)))
+      return "Duplicate session start time.";
+    starts.add(Date.parse(s.startAt));
+    if (s.id !== undefined) {
+      if (typeof s.id !== "string" || !s.id.trim() || ids.has(s.id)) {
+        return "Session IDs must be unique non-empty strings.";
+      }
+      ids.add(s.id);
+    }
+    if (s.title != null && typeof s.title !== "string")
+      return "Invalid session title.";
+    if (
+      s.capacity != null &&
+      (!Number.isInteger(s.capacity) ||
+        s.capacity <= 0 ||
+        s.capacity > 2147483647)
+    )
+      return "Invalid session capacity.";
+    if (s.mode !== undefined && !allowedSessionModes.includes(s.mode)) {
+      return "Invalid session mode.";
+    }
+    if (s.timezone !== undefined) {
+      if (typeof s.timezone !== "string") return "Invalid session timezone.";
+      try {
+        new Intl.DateTimeFormat("en", { timeZone: s.timezone });
+      } catch {
+        return "Invalid session timezone.";
+      }
+    }
+    if (
+      s.locationId != null &&
+      (typeof s.locationId !== "string" || !s.locationId.trim())
+    ) {
+      return "Invalid session location ID.";
+    }
+    if (
+      s.onlineUrl != null &&
+      (typeof s.onlineUrl !== "string" ||
+        !/^https?:\/\//i.test(s.onlineUrl) ||
+        !isValidUrl(s.onlineUrl))
+    ) {
+      return "Invalid session URL.";
+    }
+  }
+  if (ids.size && ids.size !== sessions.length) {
+    return "Provide IDs for all sessions or for none.";
+  }
+}
+
 export function validateUpdateActivity(req, res, next) {
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Expected one activity object." });
+  }
+  const message = checkActivityContent(req.body);
+  if (message) return res.status(400).json({ success: false, message });
+
   const {
     type,
     status,
@@ -318,6 +428,9 @@ export function validateUpdateActivity(req, res, next) {
   }
 
   if (slug !== undefined) {
+    if (typeof slug !== "string") {
+      return res.status(400).json({ success: false, message: "Invalid slug." });
+    }
     const normalizedSlug = slug.trim().toLowerCase();
     const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
